@@ -19,23 +19,21 @@ public class SmsReceiver extends BroadcastReceiver {
 
         String format = bundle.getString("format");
 
-        StringBuilder fullMessage = new StringBuilder();
+        StringBuilder body = new StringBuilder();
         String sender = "";
 
         for (Object pdu : pdus) {
             SmsMessage sms = SmsMessage.createFromPdu((byte[]) pdu, format);
+            if (sms == null) continue;
             sender = sms.getDisplayOriginatingAddress();
-            fullMessage.append(sms.getMessageBody());
+            body.append(sms.getDisplayMessageBody());
         }
 
-        String text = "\uD83D\uDCE9 <b>New SMS</b>\n"
-                + "<b>From:</b> " + escapeHtml(sender) + "\n"
-                + "<b>Message:</b>\n" + escapeHtml(fullMessage.toString());
-
-        TelegramSender.send(context, text);
-    }
-
-    private String escapeHtml(String s) {
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        int slot = Sims.slotFromSmsIntent(context, intent);
+        // Stored before returning, so the message survives the process being killed.
+        Outbox.rememberSms(context, body.toString());
+        Outbox.add(context, slot, Sims.label(context, slot) + "\n\uD83D\uDCE9 New SMS\n"
+                + "From: " + sender + "\n\n" + body);
+        Receivers.finishAfterDrain(context, goAsync());
     }
 }

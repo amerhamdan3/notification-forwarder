@@ -16,3 +16,6 @@
 *.swp
 .idea/
 *.iml
+
+# Telegram credentials for adb setup
+telegram.env
