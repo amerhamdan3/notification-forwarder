@@ -2,10 +2,11 @@
 set -e
 
 # ---------------------------------------------------------------------------
-# Portable build script for SMS Forwarder.
+# Portable build script for Notification Forwarder.
 #
 # Requirements:
 #   - A JDK 17 (set JAVA_HOME or have `javac` on PATH)
+#   - python3
 #   - An Android SDK with build-tools 33.0.2 and platform android-33
 #     (set ANDROID_HOME / ANDROID_SDK_ROOT, or the script tries common paths)
 #
@@ -38,7 +39,7 @@ if [ -n "$JAVA_HOME" ]; then
 fi
 export PATH="$BUILD_TOOLS:$PATH"
 
-echo "=== Building SMS Forwarder APK ==="
+echo "=== Building Notification Forwarder APK ==="
 echo "Android SDK: $ANDROID_HOME"
 
 # Generate a debug keystore if one does not already exist
@@ -49,7 +50,7 @@ if [ ! -f "$KEYSTORE" ]; then
         -alias debug \
         -keyalg RSA -keysize 2048 -validity 10000 \
         -storepass android -keypass android \
-        -dname "CN=SMS Forwarder Debug, O=Open Source, C=US"
+        -dname "CN=Notification Forwarder Debug, O=Open Source, C=US"
 fi
 
 # Clean
@@ -68,18 +69,12 @@ aapt2 link -o "$BUILD_DIR/apk/app-unsigned.apk" \
 
 # Step 2: Compile Java
 echo "Step 2: Compiling Java..."
-javac -source 11 -target 11 \
+javac -encoding UTF-8 -source 11 -target 11 \
     -classpath "$PLATFORM" \
     -d "$BUILD_DIR/obj" \
     -sourcepath "$APP_DIR/src:$BUILD_DIR/gen" \
     "$BUILD_DIR/gen/com/notificationforwarder/R.java" \
-    "$APP_DIR/src/com/notificationforwarder/TelegramSender.java" \
-    "$APP_DIR/src/com/notificationforwarder/SmsReceiver.java" \
-    "$APP_DIR/src/com/notificationforwarder/NotificationListener.java" \
-    "$APP_DIR/src/com/notificationforwarder/CallReceiver.java" \
-    "$APP_DIR/src/com/notificationforwarder/BootReceiver.java" \
-    "$APP_DIR/src/com/notificationforwarder/ForwarderService.java" \
-    "$APP_DIR/src/com/notificationforwarder/MainActivity.java"
+    "$APP_DIR"/src/com/notificationforwarder/*.java
 
 # Step 3: Convert to DEX
 echo "Step 3: Creating DEX..."
@@ -92,7 +87,7 @@ d8 --release \
 echo "Step 4: Packaging APK..."
 cd "$BUILD_DIR"
 cp apk/app-unsigned.apk app.apk
-zip -j app.apk classes.dex
+python3 -c 'import zipfile; zipfile.ZipFile("app.apk", "a", zipfile.ZIP_DEFLATED).write("classes.dex")'
 
 # Step 5: Align
 echo "Step 5: Aligning APK..."
