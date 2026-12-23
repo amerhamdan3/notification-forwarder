@@ -1,105 +1,108 @@
 package com.notificationforwarder;
 
 import android.app.Notification;
+import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Telephony;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import android.telecom.TelecomManager;
+
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+/** Forwards notifications, but only from apps the user has explicitly allowed. */
 public class NotificationListener extends NotificationListenerService {
 
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
-        // Auto-start ForwarderService when notification listener connects
-        try {
-            Intent serviceIntent = new Intent(this, ForwarderService.class);
-            startForegroundService(serviceIntent);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+        ForwarderService.start(this);
     }
 
-    // Dedup: track recently sent messages to prevent loops
-    private static final LinkedHashMap<String, Long> recentMessages = new LinkedHashMap<String, Long>() {
+    private static final LinkedHashMap<String, Long> recent = new LinkedHashMap<String, Long>() {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
             return size() > 50;
         }
     };
-    private static final long DEDUP_WINDOW_MS = 30000; // 30 seconds
+    private static final long DEDUP_WINDOW_MS = 30000;
 
-    // Skip our own notifications and system noise
-    private static final Set<String> SKIP_PACKAGES = new HashSet<>();
-    static {
-        SKIP_PACKAGES.add("com.notificationforwarder");
-        SKIP_PACKAGES.add("android");
-        SKIP_PACKAGES.add("com.android.systemui");
-        SKIP_PACKAGES.add("com.android.providers.downloads");
-        SKIP_PACKAGES.add("org.telegram.messenger");
-        SKIP_PACKAGES.add("org.telegram.messenger.web");
-        SKIP_PACKAGES.add("org.thunderdog.challegram");
-        // Note: com.android.messaging and com.google.android.apps.messaging
-        // are NOT skipped so RCS messages get forwarded
+    /** Never forwarded: ourselves, system noise, Telegram (loops) and phone apps (calls). */
+    private static final Set<String> NEVER = new HashSet<>(Arrays.asList(
+            "com.notificationforwarder", "android", "com.android.systemui",
+            "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram",
+            "com.android.server.telecom", "com.android.phone", "com.android.incallui",
+            "com.android.dialer", "com.google.android.dialer", "com.android.contacts"));
+
+    /** SMS apps besides the default one, whose notifications may repeat an SMS. */
+    private static final Set<String> SMS_APPS = new HashSet<>(Arrays.asList(
+            "com.google.android.apps.messaging", "com.android.mms", "com.android.messaging",
+            "com.samsung.android.messaging", "com.simplemobiletools.smsmessenger",
+            "org.fossify.messages"));
+
+    static boolean isBlocked(Context c, String pkg) {
+        if (NEVER.contains(pkg)) return true;
+        TelecomManager telecom = c.getSystemService(TelecomManager.class);
+        return telecom != null && pkg.equals(telecom.getDefaultDialerPackage());
     }
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         try {
             String pkg = sbn.getPackageName();
-            if (SKIP_PACKAGES.contains(pkg)) return;
+            if (!Config.allowedApps(this).contains(pkg) || isBlocked(this, pkg)) return;
 
-            // Skip ongoing/silent notifications
             Notification notification = sbn.getNotification();
-            if ((notification.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
+            if ((notification.flags & (Notification.FLAG_ONGOING_EVENT
+                    | Notification.FLAG_GROUP_SUMMARY)) != 0) return;
             if (notification.extras == null) return;
 
             CharSequence titleCs = notification.extras.getCharSequence(Notification.EXTRA_TITLE);
             CharSequence textCs = notification.extras.getCharSequence(Notification.EXTRA_TEXT);
-
             String title = titleCs != null ? titleCs.toString() : "";
             String text = textCs != null ? textCs.toString() : "";
-
-            // Skip empty notifications
             if (title.isEmpty() && text.isEmpty()) return;
 
-            // Dedup: skip if we sent the same notification recently
-            String dedupKey = pkg + "|" + title + "|" + text;
+            String key = pkg + "|" + title + "|" + text;
             long now = System.currentTimeMillis();
-            synchronized (recentMessages) {
-                Long lastSent = recentMessages.get(dedupKey);
-                if (lastSent != null && (now - lastSent) < DEDUP_WINDOW_MS) return;
-                recentMessages.put(dedupKey, now);
+            synchronized (recent) {
+                Long last = recent.get(key);
+                if (last != null && now - last < DEDUP_WINDOW_MS) return;
+                recent.put(key, now);
             }
 
-            // Get app name
-            String appName = getAppName(pkg);
-
-            String message = "\uD83D\uDD14 <b>Notification</b> — " + escapeHtml(appName) + "\n";
-            if (!title.isEmpty()) message += "<b>" + escapeHtml(title) + "</b>\n";
-            if (!text.isEmpty()) message += escapeHtml(text);
-
-            TelegramSender.send(this, message);
+            String message = "\uD83D\uDD14 " + appName(pkg) + "\n"
+                    + (title.isEmpty() ? "" : title + "\n") + text;
+            if (SMS_APPS.contains(pkg)
+                    || pkg.equals(Telephony.Sms.getDefaultSmsPackage(this))) {
+                // Held briefly: the SMS itself may arrive through SmsReceiver, which wins.
+                Outbox.addSmsAppNotification(this, message, text);
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override public void run() {
+                        Outbox.flush(getApplicationContext());
+                    }
+                }, 21_000);
+            } else {
+                Outbox.add(this, Config.ROUTE_GENERAL, message);
+            }
+            Outbox.flush(this);
         } catch (Exception e) {
             e.printStackTrace();
         }
     }
 
-    private String getAppName(String packageName) {
+    private String appName(String pkg) {
         try {
-            return getPackageManager()
-                    .getApplicationLabel(
-                            getPackageManager().getApplicationInfo(packageName, 0))
-                    .toString();
+            return getPackageManager().getApplicationLabel(
+                    getPackageManager().getApplicationInfo(pkg, 0)).toString();
         } catch (Exception e) {
-            return packageName;
+            return pkg;
         }
-    }
-
-    private String escapeHtml(String s) {
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 }

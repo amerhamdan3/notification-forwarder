@@ -4,12 +4,16 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
@@ -23,6 +27,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.Manifest;
+
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeMap;
 
 public class MainActivity extends Activity {
     private static final int PERMISSION_REQUEST = 100;
@@ -43,6 +51,11 @@ public class MainActivity extends Activity {
     private TextView statusText;
     private EditText tokenInput;
     private EditText chatIdInput;
+    private final EditText[] simChat = new EditText[Config.SLOTS];
+    private final EditText[] simLabel = new EditText[Config.SLOTS];
+    private final EditText[] simToken = new EditText[Config.SLOTS];
+    private final TextView[] simHeading = new TextView[Config.SLOTS];
+    private Button appsButton;
     private float density;
 
     @Override
@@ -67,7 +80,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Forward SMS, calls & notifications to your Telegram");
+        subtitle.setText("Forward SMS and calls to your Telegram, one chat per SIM");
         subtitle.setTextSize(14);
         subtitle.setTextColor(TEXT_MUTED);
         subtitle.setPadding(0, dp(6), 0, 0);
@@ -97,13 +110,14 @@ public class MainActivity extends Activity {
 
         root.addView(gap(16));
 
-        // ================= STEP 2: Chat ID =================
+        // ================= STEP 2: Chats =================
         LinearLayout step2 = card();
-        step2.addView(stepHeading(2, "Get your Chat ID"));
+        step2.addView(stepHeading(2, "Choose where messages go"));
         step2.addView(helpText(
                 "Tap below to open @userinfobot in Telegram. Press START and it "
-                + "will instantly reply with your numeric ID (e.g. 123456789).\n\n"
-                + "Copy that number and paste it here."));
+                + "replies with your numeric ID. For a group, add your bot to the group; "
+                + "group IDs start with a minus sign. For a private chat, send your bot a "
+                + "message first, or it cannot write to you."));
         step2.addView(gap(12));
         Button chatIdBtn = telegramButton("Get my Chat ID");
         chatIdBtn.setOnClickListener(new View.OnClickListener() {
@@ -111,14 +125,33 @@ public class MainActivity extends Activity {
         });
         step2.addView(chatIdBtn);
 
-        step2.addView(fieldLabel("Paste your Chat ID"));
+        step2.addView(fieldLabel("Default Chat ID (unknown SIM and app notifications)"));
         chatIdInput = input("123456789");
-        chatIdInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         step2.addView(chatIdInput);
+
+        for (int slot = 0; slot < Config.SLOTS; slot++) {
+            simHeading[slot] = cardHeading("");
+            simHeading[slot].setPadding(0, dp(22), 0, 0);
+            step2.addView(simHeading[slot]);
+            step2.addView(fieldLabel("Chat ID for this SIM (empty = default chat)"));
+            simChat[slot] = input("-1001234567890");
+            step2.addView(simChat[slot]);
+            step2.addView(fieldLabel("Label shown in messages (empty = carrier name)"));
+            simLabel[slot] = input(slot == 0 ? "Vodafone" : "Turkcell");
+            step2.addView(simLabel[slot]);
+            step2.addView(fieldLabel("Separate bot token (optional)"));
+            simToken[slot] = input("empty = main bot");
+            step2.addView(simToken[slot]);
+        }
         root.addView(step2);
 
-        tokenInput.setText(TelegramSender.getBotToken(this));
-        chatIdInput.setText(TelegramSender.getChatId(this));
+        tokenInput.setText(Config.get(this, Config.KEY_BOT_TOKEN));
+        chatIdInput.setText(Config.get(this, Config.KEY_CHAT_ID));
+        for (int slot = 0; slot < Config.SLOTS; slot++) {
+            simChat[slot].setText(Config.get(this, Config.slotChatKey(slot)));
+            simLabel[slot].setText(Config.get(this, Config.slotLabelKey(slot)));
+            simToken[slot].setText(Config.get(this, Config.slotTokenKey(slot)));
+        }
 
         root.addView(gap(16));
 
@@ -126,7 +159,7 @@ public class MainActivity extends Activity {
         LinearLayout step3 = card();
         step3.addView(stepHeading(3, "Save your settings"));
         step3.addView(gap(10));
-        Button saveBtn = primaryButton("💾  Save Settings");
+        Button saveBtn = primaryButton("\uD83D\uDCBE  Save Settings");
         saveBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSave(); }
         });
@@ -139,45 +172,49 @@ public class MainActivity extends Activity {
         LinearLayout step4 = card();
         step4.addView(stepHeading(4, "Allow access on your phone"));
         step4.addView(helpText(
-                "The app needs permission to read incoming messages, calls and "
-                + "notifications so it can forward them."));
+                "SMS and call access are required. SIM detection uses the phone permission."));
         step4.addView(gap(12));
-
-        Button permBtn = secondaryButton("Grant SMS & Call Permissions");
-        permBtn.setOnClickListener(new View.OnClickListener() {
+        step4.addView(action("Grant SMS & Call Permissions", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 requestPermissions(new String[]{
                         Manifest.permission.RECEIVE_SMS,
-                        Manifest.permission.READ_SMS,
                         Manifest.permission.READ_PHONE_STATE,
                         Manifest.permission.READ_CALL_LOG,
-                        Manifest.permission.READ_PHONE_NUMBERS,
                         Manifest.permission.POST_NOTIFICATIONS
                 }, PERMISSION_REQUEST);
             }
-        });
-        step4.addView(permBtn);
+        }));
 
+        step4.addView(helpText(
+                "\nApp notifications (optional, off by default): enable access, then choose "
+                + "which apps to forward. Nothing is forwarded from apps you do not choose."));
         step4.addView(gap(10));
-        Button notifBtn = secondaryButton("Enable Notification Access");
-        notifBtn.setOnClickListener(new View.OnClickListener() {
+        step4.addView(action("Enable Notification Access", new View.OnClickListener() {
             @Override public void onClick(View v) {
-                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             }
+        }));
+        step4.addView(gap(10));
+        appsButton = action("", new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseApps(); }
         });
-        step4.addView(notifBtn);
+        step4.addView(appsButton);
         root.addView(step4);
+
+        root.addView(gap(16));
+
+        root.addView(keepAliveCard());
 
         root.addView(gap(16));
 
         // ================= STEP 5: Start & test =================
         LinearLayout step5 = card();
-        step5.addView(stepHeading(5, "Start forwarding"));
+        step5.addView(stepHeading(6, "Start forwarding"));
         step5.addView(gap(10));
         Button startBtn = secondaryButton("Start Forwarder Service");
         startBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                startForegroundService(new Intent(MainActivity.this, ForwarderService.class));
+                ForwarderService.start(MainActivity.this);
                 updateStatus();
             }
         });
@@ -207,10 +244,9 @@ public class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
 
-        if (TelegramSender.isConfigured(this)) {
-            startForegroundService(new Intent(this, ForwarderService.class));
+        if (Config.isConfigured(this)) {
+            ForwarderService.start(this);
         }
-        updateStatus();
     }
 
     // ---------------- Actions ----------------
@@ -231,30 +267,163 @@ public class MainActivity extends Activity {
     }
 
     private void onSave() {
-        String token = tokenInput.getText().toString().trim();
-        String chatId = chatIdInput.getText().toString().trim();
-        if (token.isEmpty() || chatId.isEmpty()) {
-            toast("Paste both a bot token and a chat ID first");
-            return;
+        Config.put(this, Config.KEY_BOT_TOKEN, text(tokenInput));
+        Config.put(this, Config.KEY_CHAT_ID, text(chatIdInput));
+        for (int slot = 0; slot < Config.SLOTS; slot++) {
+            Config.put(this, Config.slotChatKey(slot), text(simChat[slot]));
+            Config.put(this, Config.slotLabelKey(slot), text(simLabel[slot]));
+            Config.put(this, Config.slotTokenKey(slot), text(simToken[slot]));
         }
-        TelegramSender.saveConfig(this, token, chatId);
-        toast("Settings saved ✓");
+        toast(Config.isConfigured(this)
+                ? "Settings saved \u2713" : "Saved, but a bot token and a chat ID are still needed");
+        Outbox.flush(this);
         updateStatus();
     }
 
+    private static String text(EditText e) {
+        return e.getText().toString().trim();
+    }
+
     private void onTest() {
-        if (!TelegramSender.isConfigured(this)) {
+        if (!Config.isConfigured(this)) {
             toast("Save your Telegram settings first");
             return;
         }
-        TelegramSender.send(this,
-                "✅ <b>Notification Forwarder</b> is working!\nTest message from your phone.");
+        toast("Sending test\u2026");
+        Outbox.IO.execute(new Runnable() {
+            @Override public void run() {
+                final String report = TelegramSender.test(getApplicationContext());
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing()) return;
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Test result")
+                                .setMessage(report)
+                                .setPositiveButton("OK", null)
+                                .show();
+                        updateStatus();
+                    }
+                });
+            }
+        });
+    }
+
+    /** Multi-choice list of launchable apps whose notifications may be forwarded. */
+    private void chooseApps() {
+        PackageManager pm = getPackageManager();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        final TreeMap<String, String> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (ResolveInfo info : pm.queryIntentActivities(launcher, 0)) {
+            String pkg = info.activityInfo.packageName;
+            if (NotificationListener.isBlocked(this, pkg)) continue;
+            byName.put(info.loadLabel(pm) + " (" + pkg + ")", pkg);
+        }
+        final String[] names = byName.keySet().toArray(new String[0]);
+        final Set<String> chosen = Config.allowedApps(this);
+        boolean[] checked = new boolean[names.length];
+        for (int i = 0; i < names.length; i++) checked[i] = chosen.contains(byName.get(names[i]));
         new AlertDialog.Builder(this)
-                .setTitle("Test Sent")
-                .setMessage("Check your Telegram — you should see a test message. "
-                        + "If not, double-check your token and Chat ID.")
-                .setPositiveButton("OK", null)
+                .setTitle("Forward notifications from")
+                .setMultiChoiceItems(names, checked,
+                        new DialogInterface.OnMultiChoiceClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int which, boolean on) {
+                                if (on) chosen.add(byName.get(names[which]));
+                                else chosen.remove(byName.get(names[which]));
+                            }
+                        })
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        Config.setAllowedApps(MainActivity.this, chosen);
+                        updateStatus();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /** Steps without which MIUI and Android 13 stop or starve the app. */
+    private LinearLayout keepAliveCard() {
+        LinearLayout c = card();
+        c.addView(stepHeading(5, "Keep it running"));
+        c.addView(helpText(
+                "Battery: allow the app to run unrestricted. On Xiaomi also set "
+                + "Battery saver to \"No restrictions\"."));
+        c.addView(gap(10));
+        c.addView(action("Ignore battery optimisation", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
+            }
+        }));
+
+        String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
+        if (maker.equals("xiaomi") || maker.equals("redmi") || maker.equals("poco")) {
+            c.addView(gap(10));
+            c.addView(action("Xiaomi battery saver", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    open(new Intent()
+                            .setClassName("com.miui.powerkeeper",
+                                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity")
+                            .putExtra("package_name", getPackageName())
+                            .putExtra("package_label", getString(R.string.app_name)));
+                }
+            }));
+            c.addView(helpText("\nAutostart: turn it on for this app, or nothing works after "
+                    + "a reboot or once the app is swiped away."));
+            c.addView(gap(10));
+            c.addView(action("Xiaomi Autostart", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    open(new Intent().setClassName("com.miui.securitycenter",
+                            "com.miui.permcenter.autostart.AutoStartManagementActivity"));
+                }
+            }));
+            c.addView(helpText("\nOTP codes: in Other permissions, allow \"Service SMS\" "
+                    + "(or \"Notification SMS\"). Without it bank and login codes may never "
+                    + "reach the app."));
+            c.addView(gap(10));
+            c.addView(action("Xiaomi Other permissions", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    open(new Intent("miui.intent.action.APP_PERM_EDITOR")
+                            .setClassName("com.miui.securitycenter",
+                                    "com.miui.permcenter.permissions.PermissionsEditorActivity")
+                            .putExtra("extra_pkgname", getPackageName()));
+                }
+            }));
+        }
+
+        c.addView(helpText("\nAndroid 13 \"Restricted setting\": if SMS or notification access is "
+                + "greyed out (app installed from a file), open App info, tap the \u22ee menu, "
+                + "choose \"Allow restricted settings\", then try again."));
+        c.addView(gap(10));
+        c.addView(action("Open App info", new View.OnClickListener() {
+            @Override public void onClick(View v) { open(appInfo()); }
+        }));
+        return c;
+    }
+
+    private Intent appInfo() {
+        return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName()));
+    }
+
+    /** Vendor screens differ between versions, so fall back to App info. */
+    private void open(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            try {
+                startActivity(appInfo());
+            } catch (Exception ignored) {
+                toast("Could not open that settings screen");
+            }
+        }
+    }
+
+    private Button action(String label, View.OnClickListener listener) {
+        Button b = secondaryButton(label);
+        b.setOnClickListener(listener);
+        return b;
     }
 
     @Override
@@ -264,15 +433,29 @@ public class MainActivity extends Activity {
     }
 
     private void updateStatus() {
+        for (int slot = 0; slot < Config.SLOTS; slot++) {
+            String carrier = Sims.carrier(this, slot);
+            simHeading[slot].setText("SIM " + (slot + 1)
+                    + (carrier.isEmpty() ? "" : " \u2014 " + carrier));
+        }
+        int apps = Config.allowedApps(this).size();
+        appsButton.setText("Choose apps to forward (" + (apps == 0 ? "off" : apps) + ")");
+        boolean battery = getSystemService(PowerManager.class)
+                .isIgnoringBatteryOptimizations(getPackageName());
+        String lastOk = TelegramSender.lastOk(this);
+        String error = TelegramSender.lastError(this);
         statusText.setText(TextUtils.concat(
-                statusRow("Telegram configured", TelegramSender.isConfigured(this)),
-                statusRow("SMS permission",
-                        granted(Manifest.permission.RECEIVE_SMS)),
-                statusRow("Call permission",
+                statusRow("Telegram configured", Config.isConfigured(this)),
+                statusRow("SMS permission", granted(Manifest.permission.RECEIVE_SMS)),
+                statusRow("Phone permission (SIM detection)",
                         granted(Manifest.permission.READ_PHONE_STATE)),
-                statusRow("Notification access", isNotificationListenerEnabled()),
-                statusRow("Internet permission",
-                        granted(Manifest.permission.INTERNET))
+                statusRow("Call log permission", granted(Manifest.permission.READ_CALL_LOG)),
+                statusRow("Battery unrestricted", battery),
+                apps == 0 ? "App notifications: off\n"
+                        : statusRow("Notification access", isNotificationListenerEnabled()),
+                "Waiting to send: " + Outbox.size(this),
+                lastOk.isEmpty() ? "" : "\nLast sent: " + lastOk,
+                error.isEmpty() ? "" : "\nLast problem: " + error
         ));
     }
 
@@ -303,6 +486,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        CallLogScanner.scanAsync(this);
         updateStatus();
     }
 
