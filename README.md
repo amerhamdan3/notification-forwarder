@@ -1,7 +1,7 @@
 # Notification Forwarder
 
 A small, self-hosted Android app that forwards **your own** phone's incoming
-SMS messages, call events, and app notifications to a Telegram chat that
+SMS messages, call events, and chosen app notifications to Telegram chats that
 **you** control.
 
 It's meant as a personal tool — for example, to read messages from a spare/backup
@@ -31,75 +31,79 @@ liability for misuse. See [LICENSE](LICENSE).
 
 ## Features
 
-- Forwards incoming **SMS** to Telegram
-- Forwards **incoming / missed call** events
-- Forwards **notifications** from other apps (with de-duplication)
-- Runs as a foreground service and restarts after reboot
-- Per-user configuration via an in-app settings screen (no code editing needed)
+- **SMS** and **missed / rejected / incoming calls**, each labelled with the SIM it came on
+- **One Telegram chat per SIM** (optionally a separate bot per SIM), plus a default chat
+- **Offline queue with retry**: a message is removed only after Telegram accepts it
+- **App notifications**: only from apps you choose; off by default
+- No duplicate when the SMS app also shows a notification for a forwarded SMS
+- Restarts after reboot; bot token excluded from backups
 
 ## Setup
 
-Everything is done **inside the app** — a built-in step-by-step wizard walks
-you through it, with buttons that open the right Telegram bots for you. No
-technical knowledge required.
+### 1. Install
 
-### 1. Install the app
-
-Grab the APK from the [Releases](../../releases) page (or build from source,
-see below) and sideload it:
+Take the APK from the [Releases](../../releases) page or build it, then:
 
 ```bash
-adb install NotificationForwarder.apk
+adb install -r NotificationForwarder.apk
 ```
 
-You may need to enable "Install unknown apps" for your file manager/browser.
+Installing with `adb` avoids Android 13's "Restricted setting" block. If you install
+from a file manager instead: App info → ⋮ → **Allow restricted settings**.
+
+Or let `./setup-phone.sh SERIAL` install, grant the permissions and, if a `telegram.env`
+file is present (see the script header), configure the chats and send test messages.
 
 ### 2. Follow the in-app wizard
 
-Open the app and work down the numbered cards:
+1. Create a bot with @BotFather and paste its token.
+2. Enter a default chat ID and, per SIM, a chat ID and label. For a private chat,
+   send the bot a message first; for a group, add the bot to it.
+3. Save.
+4. Grant SMS and call permissions. Optionally enable notification access and choose apps.
+5. Do the "Keep it running" steps.
+6. Start, then **Send Test Message**: the real result for each chat is shown.
 
-1. **Create your bot** — tap **Open BotFather**, send `/newbot`, and paste the
-   token it gives you back into the app.
-2. **Get your Chat ID** — tap **Get my Chat ID** (opens `@userinfobot`), press
-   START, and paste the number it replies with.
-3. **Save Settings.**
-4. **Allow access** — grant SMS/call permissions and enable Notification Access.
-5. **Start forwarding** and tap **Send Test Message** to confirm it works.
+### Xiaomi / MIUI
 
-Each user configures their **own** bot, so messages only ever go to a Telegram
-chat you control.
+- **Autostart** on.
+- Battery saver: **No restrictions**.
+- Other permissions → **Service SMS** (OTP codes may otherwise never reach the app).
+
+### Configure over adb (optional)
+
+```bash
+adb shell am broadcast -f 32 -n com.notificationforwarder/.ConfigReceiver \
+  --es bot_token TOKEN --es chat_id DEFAULT \
+  --es sim0_chat CHAT_A --es sim0_label Vodafone \
+  --es sim1_chat CHAT_B --es sim1_label Turkcell --ez test true
+```
+
+The receiver requires the `DUMP` permission, which the adb shell has and other apps cannot get.
+The token may end up in your shell history.
+
+## Limits
+
+- Delivery is at-least-once: if the app is killed mid-send, a message can arrive twice.
+- Queued messages are dropped after 7 days or beyond 1000 entries.
+- The live "incoming call" alert identifies the SIM on Android 12+ only; the missed or
+  rejected follow-up reads it from the call log.
+- App notifications carry no SIM and go to the default chat. RCS chat messages are not
+  SMS: allow your messaging app if you want them.
 
 ## Building from source
 
-Requirements:
-
-- JDK 17 (`JAVA_HOME` set, or `javac` on your `PATH`)
-- Android SDK with **build-tools 33.0.2** and **platform android-33**
-  (set `ANDROID_HOME`, or the script checks common install locations)
+Requirements: JDK 17, python3, and an Android SDK with **build-tools 33.0.2** and
+**platform android-33** (set `ANDROID_HOME`).
 
 ```bash
+./test.sh    # logic tests, no device needed
 ./build.sh
 ```
 
-The script generates a throwaway `debug.keystore` on first run and produces
-`NotificationForwarder.apk`. This debug key is fine for personal sideloading but **not**
-for publishing to an app store — generate your own release key for that.
-
-## How it works
-
-| Component | Role |
-|-----------|------|
-| `SmsReceiver` | Catches incoming SMS broadcasts |
-| `CallReceiver` | Detects incoming / missed calls |
-| `NotificationListener` | Reads notifications from other apps |
-| `ForwarderService` | Foreground service that keeps forwarding alive |
-| `BootReceiver` | Restarts the service after reboot |
-| `TelegramSender` | Sends messages to your Telegram chat |
-| `MainActivity` | Settings + permissions UI |
-
-Your token and chat ID are stored locally in the app's private
-`SharedPreferences` and never leave the device except when contacting the
-Telegram Bot API.
+The script creates `debug.keystore` on first run. **Keep that file**: an APK signed with a
+different key cannot update an installed app. CI builds use the `KEYSTORE_BASE64` repository
+secret when set, and a throwaway key otherwise.
 
 ## License
 
